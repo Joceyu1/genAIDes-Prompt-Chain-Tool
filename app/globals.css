@@ -1409,11 +1409,32 @@ main {
 }
 .prompt-variables button {
   border: 1px solid var(--border);
-  padding: 5px 6px;
+  padding: 6px 8px;
   border-radius: 4px;
   color: var(--accent);
   background: var(--accent-soft);
-  font-size: 9px;
+  font-size: 11px;
+}
+.prompt-reference-picker {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.prompt-reference-picker .form-field {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin-top: 0;
+}
+.prompt-reference-status {
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.prompt-reference-status:not(:empty) {
+  margin-top: 8px;
 }
 .toast {
   position: fixed;
@@ -1760,6 +1781,7 @@ main {
   margin: 0 0 20px;
   font-size: 12px;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 .chain-run-warning svg {
   flex-shrink: 0;

@@ -66,6 +66,11 @@ import {
   normalizeModelKey,
   normalizeRegistryProvider,
 } from "@/lib/model-catalog";
+import {
+  chainPromptReferenceIssue,
+  findUnavailableStepReference,
+  PROMPT_CHARACTER_LIMIT,
+} from "@/lib/prompt-references";
 
 type Theme = "light" | "dark" | "system";
 type Section = "chains" | "media";
@@ -78,7 +83,9 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok)
-    throw new Error(data.error || `Request failed (${response.status}).`);
+    throw new Error(data.error || `Request failed (${response.status}).`, {
+      cause: data,
+    });
   return data;
 }
 const date = (value: string) =>
@@ -93,7 +100,7 @@ function chainRunIssue(chain: PromptChain): string {
     return "Generation supports up to 10 steps per run. Split this chain to run it.";
   if (chain.steps.some((step) => step.generation_ready === false))
     return "A step uses an unavailable, inactive, or unsupported model. Choose a supported model before running.";
-  return "";
+  return chainPromptReferenceIssue(chain.steps);
 }
 const exampleSteps = [
   {
@@ -1130,8 +1137,12 @@ function ChainEditor({
   const [reordering, setReordering] = useState(false);
   const [dragged, setDragged] = useState<string | null>(null);
   const [over, setOver] = useState<string | null>(null);
-  const [runVersion, setRunVersion] = useState(0);
+  const [latestRun, setLatestRun] = useState<ChainRun>();
   const steps = [...chain.steps].sort((a, b) => a.position - b.position);
+  const editingIndex =
+    editing === "new"
+      ? steps.length
+      : steps.findIndex((s) => s.id === editing?.id);
   const runIssue = chainRunIssue(chain);
   const canReorder = steps.length < 1000;
   async function reorder(from: number, to: number) {
@@ -1467,20 +1478,18 @@ function ChainEditor({
         </div>
       ) : (
         <RunHistory
-          key={`${chain.id}-${runVersion}`}
+          key={`${chain.id}-${latestRun?.id ?? ""}`}
           chain={chain}
+          initialRun={latestRun}
           notify={notify}
           onRun={() => setRunDialog(true)}
         />
       )}
-      {editing && (
+      {editing && editingIndex >= 0 && (
         <StepDialog
           step={editing === "new" ? undefined : editing}
-          number={
-            editing === "new"
-              ? steps.length + 1
-              : steps.findIndex((s) => s.id === editing.id) + 1
-          }
+          number={editingIndex + 1}
+          earlierSteps={steps.slice(0, editingIndex)}
           onClose={() => setEditing(null)}
           onSave={saveStep}
         />
@@ -1504,11 +1513,16 @@ function ChainEditor({
         <RunDialog
           chain={chain}
           onClose={() => setRunDialog(false)}
-          onComplete={() => {
+          onResult={(run) => {
             setRunDialog(false);
-            setRunVersion((v) => v + 1);
+            setLatestRun(run);
             setTab("outputs");
-            notify("Your chain has finished creating");
+            notify(
+              run.status === "failed"
+                ? "Chain stopped. Review the result."
+                : "Your chain has finished creating",
+              run.status === "failed",
+            );
           }}
         />
       )}
@@ -1519,11 +1533,13 @@ function ChainEditor({
 function StepDialog({
   step,
   number,
+  earlierSteps,
   onClose,
   onSave,
 }: {
   step?: ChainStep;
   number: number;
+  earlierSteps: ChainStep[];
   onClose: () => void;
   onSave: (v: {
     name: string;
@@ -1536,6 +1552,16 @@ function StepDialog({
 }) {
   const [name, setName] = useState(step?.name || "");
   const [prompt, setPrompt] = useState(step?.prompt || "");
+  const promptField = useRef<HTMLTextAreaElement>(null);
+  const [referenceStepId, setReferenceStepId] = useState("");
+  const [insertionIssue, setInsertionIssue] = useState("");
+  const referenceIndex = earlierSteps.findIndex(
+    ({ id }) => id === referenceStepId,
+  );
+  const unavailableReference = findUnavailableStepReference(
+    prompt,
+    earlierSteps.length,
+  );
   const [kind, setKind] = useState<StepKind>(step?.kind || "text");
   const [role, setRole] = useState(step ? (step.role ?? "") : "user");
   const [modelId, setModelId] = useState<string | null>(step?.model_id ?? null);
@@ -1571,6 +1597,30 @@ function StepDialog({
         getSupportedModelKind(selectedModel.model) !== kind ||
         (selectedModel.kind !== undefined && selectedModel.kind !== kind)
       : modelId !== step?.model_id || step?.generation_ready !== true);
+
+  function insertVariable(variable: string) {
+    const field = promptField.current;
+    if (!field) return;
+    const { selectionStart, selectionEnd } = field;
+    const token = `{{${variable}}}`;
+    const nextPrompt =
+      prompt.slice(0, selectionStart) + token + prompt.slice(selectionEnd);
+    if (nextPrompt.length > PROMPT_CHARACTER_LIMIT) {
+      setInsertionIssue(
+        `The prompt can have up to ${PROMPT_CHARACTER_LIMIT} characters. Select text to replace or shorten the prompt.`,
+      );
+      return;
+    }
+    setPrompt(nextPrompt);
+    setInsertionIssue("");
+    const nextCaret = selectionStart + token.length;
+    requestAnimationFrame(() => {
+      if (!field.isConnected) return;
+      field.focus();
+      field.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
+
   useEffect(() => {
     let mounted = true;
     api<{ models: RegistryModelDescriptor[] }>("/api/models")
@@ -1780,31 +1830,67 @@ function StepDialog({
         <label className="form-field">
           Prompt
           <textarea
+            ref={promptField}
             className="prompt-textarea"
             required
             rows={7}
-            maxLength={2000}
-            placeholder="Tell the model what to do. Use {{previous}} to include the last step’s output."
+            maxLength={PROMPT_CHARACTER_LIMIT}
+            placeholder="Tell the model what to do in this step."
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              setPrompt(e.target.value);
+              setInsertionIssue("");
+            }}
+            aria-invalid={!!unavailableReference}
+            aria-describedby="prompt-reference-status"
           />
         </label>
         <div className="prompt-variables">
-          <span>Insert variable</span>
-          {["input", "previous", ...(number > 1 ? ["step.1"] : [])].map((v) => (
+          <span>Insert into prompt</span>
+          <button type="button" onClick={() => insertVariable("input")}>
+            Original input
+          </button>
+          {earlierSteps.length > 0 && (
+            <button type="button" onClick={() => insertVariable("previous")}>
+              Previous step output
+            </button>
+          )}
+        </div>
+        {earlierSteps.length > 0 && (
+          <div className="prompt-reference-picker">
+            <label className="form-field">
+              Earlier step
+              <select
+                value={referenceStepId}
+                onChange={(e) => setReferenceStepId(e.target.value)}
+              >
+                <option value="">Choose a step</option>
+                {earlierSteps.map((earlier, index) => (
+                  <option key={earlier.id} value={earlier.id}>
+                    Step {index + 1} · {earlier.name}
+                  </option>
+                ))}
+              </select>
+            </label>
             <button
               type="button"
-              key={v}
-              onClick={() =>
-                setPrompt(
-                  (p) => `${p}${p && !p.endsWith(" ") ? " " : ""}{{${v}}}`,
-                )
-              }
+              className="button secondary"
+              disabled={referenceIndex < 0}
+              onClick={() => insertVariable(`step.${referenceIndex + 1}`)}
             >
-              <code>{`{{${v}}}`}</code>
+              Insert step output
             </button>
-          ))}
-        </div>
+          </div>
+        )}
+        <p
+          id="prompt-reference-status"
+          className="prompt-reference-status"
+          role="status"
+        >
+          {insertionIssue ||
+            (unavailableReference &&
+              `${unavailableReference} is unavailable at this step. Use an earlier step before running.`)}
+        </p>
         {error && (
           <div role="alert" className="form-error">
             {error}
@@ -1834,11 +1920,11 @@ function StepDialog({
 function RunDialog({
   chain,
   onClose,
-  onComplete,
+  onResult,
 }: {
   chain: PromptChain;
   onClose: () => void;
-  onComplete: () => void;
+  onResult: (run: ChainRun) => void;
 }) {
   const [input, setInput] = useState("");
   const [image, setImage] = useState<string | undefined>();
@@ -1883,13 +1969,28 @@ function RunDialog({
           setBusy(true);
           setError("");
           try {
-            await api(`/api/chains/${chain.id}/runs`, {
-              method: "POST",
-              body: JSON.stringify({ input, image }),
-            });
-            onComplete();
-          } catch (e) {
-            setError((e as Error).message);
+            const { run } = await api<{ run: ChainRun }>(
+              `/api/chains/${chain.id}/runs`,
+              {
+                method: "POST",
+                body: JSON.stringify({ input, image }),
+              },
+            );
+            onResult(run);
+          } catch (error) {
+            const run =
+              error instanceof Error
+                ? (error.cause as { run?: ChainRun } | undefined)?.run
+                : undefined;
+            if (run?.status === "failed" && run.chain_id === chain.id) {
+              onResult(run);
+            } else {
+              setError(
+                error instanceof Error
+                  ? error.message
+                  : "Could not run the chain. Try again.",
+              );
+            }
           } finally {
             setBusy(false);
           }
@@ -2028,18 +2129,26 @@ function RunDialog({
 
 function RunHistory({
   chain,
+  initialRun,
   notify,
   onRun,
 }: {
   chain: PromptChain;
+  initialRun?: ChainRun;
   notify: (m: string, e?: boolean) => void;
   onRun: () => void;
 }) {
-  const [runs, setRuns] = useState<ChainRun[]>([]);
+  const [runs, setRuns] = useState<ChainRun[]>(initialRun ? [initialRun] : []);
   const [legacy, setLegacy] = useState<LegacyHistoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [opened, setOpened] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(initialRun?.id ?? null);
+  const resultButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!initialRun) return;
+    const frame = requestAnimationFrame(() => resultButton.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [initialRun]);
   const load = useCallback(() => {
     setLoading(true);
     setError("");
@@ -2047,21 +2156,26 @@ function RunHistory({
       `/api/chains/${chain.id}/runs`,
     )
       .then((d) => {
-        setRuns(d.runs);
+        const savedRun = d.runs.find((run) => run.id === initialRun?.id);
+        setRuns(
+          initialRun && (!savedRun || savedRun.status === "running")
+            ? [initialRun, ...d.runs.filter((run) => run.id !== initialRun.id)]
+            : d.runs,
+        );
         setLegacy(d.legacy ?? []);
       })
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
-  }, [chain.id]);
+  }, [chain.id, initialRun]);
   useEffect(load, [load]);
-  if (loading)
+  if (loading && !runs.length)
     return (
       <div className="loading-state">
         <LoaderCircle className="spin" />
         Loading your creations…
       </div>
     );
-  if (error)
+  if (error && !runs.length)
     return (
       <div className="empty-library">
         <CircleHelp size={30} />
@@ -2093,11 +2207,21 @@ function RunHistory({
     );
   return (
     <>
+      {error && (
+        <div className="form-error" role="status">
+          Couldn’t refresh run history. {error}{" "}
+          <button className="button secondary" onClick={load}>
+            Try again
+          </button>
+        </div>
+      )}
       <div className="run-list">
         {runs.map((run) => (
           <article className="run-card" key={run.id}>
             <button
               className="run-card-heading"
+              ref={run.id === initialRun?.id ? resultButton : undefined}
+              aria-expanded={opened === run.id}
               onClick={() => setOpened(opened === run.id ? null : run.id)}
             >
               <div className={`run-status-icon ${run.status}`}>
@@ -2265,8 +2389,10 @@ function MediaLibrary({
 }) {
   const [chainId, setChainId] = useState(chains[0]?.id || "");
   const [runDialog, setRunDialog] = useState(false);
-  const [runVersion, setRunVersion] = useState(0);
+  const [latestRun, setLatestRun] = useState<ChainRun>();
   const chain = chains.find((c) => c.id === chainId) || chains[0];
+  const currentResult =
+    latestRun?.chain_id === chain?.id ? latestRun : undefined;
   return (
     <>
       <div className="page-heading">
@@ -2296,8 +2422,9 @@ function MediaLibrary({
       </div>
       {chain ? (
         <RunHistory
-          key={`${chain.id}-${runVersion}`}
+          key={`${chain.id}-${currentResult?.id ?? ""}`}
           chain={chain}
+          initialRun={currentResult}
           notify={notify}
           onRun={() => setRunDialog(true)}
         />
@@ -2314,10 +2441,15 @@ function MediaLibrary({
         <RunDialog
           chain={chain}
           onClose={() => setRunDialog(false)}
-          onComplete={() => {
+          onResult={(run) => {
             setRunDialog(false);
-            setRunVersion((v) => v + 1);
-            notify("Your chain has finished creating");
+            setLatestRun(run);
+            notify(
+              run.status === "failed"
+                ? "Chain stopped. Review the result."
+                : "Your chain has finished creating",
+              run.status === "failed",
+            );
           }}
         />
       )}

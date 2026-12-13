@@ -423,6 +423,42 @@ test("prompt steps support editing, keyboard reordering, image models, and delet
   expect(state.chains[0].steps.map((s) => s.position)).toEqual([1, 2]);
 });
 
+test("step output references insert at the selection and flag unavailable steps", async ({
+  page,
+}) => {
+  const state = await mockApi(page);
+  await page.goto("/");
+  await openFirst(page);
+  await page.getByRole("button", { name: "Add a step" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Step name").fill("Pick the best caption");
+  const prompt = dialog.getByRole("textbox", { name: "Prompt", exact: true });
+  const earlierStep = dialog.getByLabel("Earlier step");
+  await expect(earlierStep.locator("option")).toHaveCount(3);
+  await prompt.fill("Choose from REPLACE and explain why.");
+  await prompt.evaluate((field: HTMLTextAreaElement) =>
+    field.setSelectionRange(12, 19),
+  );
+  await earlierStep.selectOption({ label: "Step 2 · Write five captions" });
+  await dialog.getByRole("button", { name: "Insert step output" }).click();
+  await expect(prompt).toHaveValue("Choose from {{step.2}} and explain why.");
+  await expect(prompt).toBeFocused();
+  await expect(prompt).toHaveJSProperty("selectionStart", 22);
+  await prompt.fill("Choose from {{step.3}}.");
+  await expect(dialog.getByRole("status")).toContainText(
+    "{{step.3}} is unavailable at this step.",
+  );
+  await expect(prompt).toHaveAttribute("aria-invalid", "true");
+  await dialog.getByRole("button", { name: "Add step", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Run chain" })).toBeDisabled();
+  await expect(page.getByText(/Step 3.*uses \{\{step\.3\}\}/)).toBeVisible();
+  expect(state.chains[0].steps[2].prompt).toBe("Choose from {{step.3}}.");
+  await page.getByRole("heading", { name: "Pick the best caption" }).click();
+  await prompt.fill("Choose from {{step.2}}.");
+  await dialog.getByRole("button", { name: "Save step" }).click();
+  await expect(page.getByRole("button", { name: "Run chain" })).toBeEnabled();
+});
+
 test("new text steps default to Gemini with qualified free-tier guidance", async ({
   page,
 }) => {
@@ -837,7 +873,11 @@ test("running a chain sends input, shows outputs, and exposes history in the med
     .fill("A very serious cat in a tiny hat");
   await dialog.getByRole("button", { name: "Run chain", exact: true }).click();
   await expect(page.locator(".run-card")).toHaveCount(1);
-  await page.locator(".run-card-heading").click();
+  const run = page.getByRole("button", {
+    name: /A very serious cat in a tiny hat/,
+  });
+  await expect(run).toHaveAttribute("aria-expanded", "true");
+  await expect(run).toBeFocused();
   await expect(page.locator(".run-output")).toHaveCount(2);
   await expect(page.locator(".run-output pre").first()).toContainText(
     "A picture is worth a thousand punchlines.",
@@ -852,6 +892,80 @@ test("running a chain sends input, shows outputs, and exposes history in the med
   await expect(page.locator(".run-card")).toHaveCount(1);
   await page.getByLabel("Filter media by prompt chain").selectOption(ids.other);
   await expect(page.locator(".run-card")).toHaveCount(0);
+});
+
+test("request errors keep the run input and a failed run opens its saved partial result", async ({
+  page,
+}) => {
+  const state = await mockApi(page);
+  const input = "A photo that keeps its first result";
+  const partialResult = "A half-finished studio portrait.";
+  const providerError =
+    "The AI provider could not complete this step. Try again later.";
+  const requestError = "Check the model for this step before running.";
+  let attempts = 0;
+  let failHistoryOnce = true;
+  await page.route(`**/api/chains/${ids.chain}/runs`, async (route) => {
+    if (route.request().method() === "GET") {
+      if (!failHistoryOnce) return route.fallback();
+      failHistoryOnce = false;
+      return route.fulfill({
+        status: 503,
+        json: { error: "History is temporarily unavailable." },
+      });
+    }
+    attempts += 1;
+    if (attempts === 1) {
+      return route.fulfill({ status: 400, json: { error: requestError } });
+    }
+    const run: ChainRun = {
+      id: crypto.randomUUID(),
+      chain_id: ids.chain,
+      input,
+      status: "failed",
+      error: providerError,
+      created_at: stamp,
+      outputs: [
+        {
+          step_id: ids.first,
+          step_name: "Describe the image",
+          kind: "text",
+          content: partialResult,
+        },
+      ],
+    };
+    state.runs.unshift(run);
+    return route.fulfill({ status: 502, json: { error: providerError, run } });
+  });
+
+  await page.goto("/");
+  await openFirst(page);
+  await page.getByRole("button", { name: "Run chain", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Your input").fill(input);
+  await dialog.getByRole("button", { name: "Run chain", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toHaveText(requestError);
+  await expect(dialog.getByLabel("Your input")).toHaveValue(input);
+  await dialog.getByRole("button", { name: "Run chain", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const run = page.getByRole("button", {
+    name: new RegExp(`${input}.*failed`),
+  });
+  await expect(run).toHaveAttribute("aria-expanded", "true");
+  await expect(run).toBeFocused();
+  await expect(page.locator(".run-card")).toHaveCount(1);
+  await expect(page.getByText(providerError, { exact: true })).toBeVisible();
+  await expect(page.getByText(partialResult, { exact: true })).toBeVisible();
+  await expect(page.getByText(/Couldn’t refresh run history/)).toBeVisible();
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(page.getByText(/Couldn’t refresh run history/)).toHaveCount(0);
+  await expect(page.locator(".run-card")).toHaveCount(1);
+
+  await page
+    .getByRole("button", { name: "Media library", exact: true })
+    .click();
+  await run.click();
+  await expect(page.getByText(partialResult, { exact: true })).toBeVisible();
 });
 
 test("saved history is read-only literal text and follows the selected chain", async ({
@@ -1094,7 +1208,7 @@ test("OAuth failures are actionable and never expose callback codes", async ({
   await expect(page.locator(".auth-error")).toContainText(
     "administrator check could not run",
   );
-  await expect(page).toHaveURL("http://localhost:3000/");
+  await expect(page).toHaveURL("/");
   await expect(
     page.getByRole("button", { name: "Continue with Google", exact: true }),
   ).toBeVisible();

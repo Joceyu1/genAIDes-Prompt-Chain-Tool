@@ -1,4 +1,5 @@
 import type { ChainStep } from "./types";
+import { PROMPT_VARIABLE_PATTERN } from "./prompt-references";
 import {
   getModelProvider,
   getSupportedModelKind,
@@ -175,7 +176,7 @@ export function renderPrompt(
   outputs: string[],
 ): string {
   return template.replace(
-    /\{\{\s*(input|previous|step\.(\d+))\s*\}\}/g,
+    PROMPT_VARIABLE_PATTERN,
     (_match, name: string, number: string) => {
       if (name === "input") return input;
       if (name === "previous") return previous;

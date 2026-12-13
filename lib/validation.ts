@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getSupportedModelKind } from "./model-catalog";
+import { PROMPT_CHARACTER_LIMIT } from "./prompt-references";
 export { TEXT_MODELS, IMAGE_MODELS } from "./model-catalog";
 export const uuid = z.string().uuid();
 const chainFields = z
@@ -22,7 +23,7 @@ const stepFields = z
     prompt: z
       .string()
       .min(1)
-      .max(2000)
+      .max(PROMPT_CHARACTER_LIMIT)
       .refine((v) => v.trim().length > 0, "Add a prompt"),
     kind: z.enum(["text", "image"]),
     model: z.string().max(200),

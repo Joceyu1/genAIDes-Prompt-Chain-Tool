@@ -19,6 +19,7 @@ import type { ChainRun, RunOutput } from "@/lib/types";
 import { randomUUID } from "node:crypto";
 import { getChain } from "@/lib/chain-store";
 import { getRegistryModels } from "@/lib/model-registry";
+import { chainPromptReferenceIssue } from "@/lib/prompt-references";
 import { listLegacyHistory } from "@/lib/legacy-history";
 import {
   createRun,
@@ -135,6 +136,8 @@ export const POST = route(async (request, { params }) => {
         `Check the model and prompt for step “${step.name}” before running.`,
       );
   }
+  const referenceIssue = chainPromptReferenceIssue(steps);
+  if (referenceIssue) throw new ApiError(400, referenceIssue);
   // Resolve every step and credential before storage probes, history or any
   // provider call. An unavailable provider never triggers a paid fallback.
   const providerKeys = {

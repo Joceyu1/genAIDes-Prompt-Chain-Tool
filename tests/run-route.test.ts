@@ -136,7 +136,7 @@ describe("persistent sequential run endpoint", () => {
   it("uses existing-schema RPCs, passes each output into the next step, and saves completion", async () => {
     const { db, updates, upload } = database([
       makeStep(1, "Describe {{input}}"),
-      makeStep(2, "Make {{previous}} funny"),
+      makeStep(2, "Make {{ step.1 }} funny"),
     ]);
     mocks.auth.mockResolvedValue({ db, user: { id: adminId } });
     mocks.generate
@@ -168,6 +168,26 @@ describe("persistent sequential run endpoint", () => {
       p_input: "A cat in a hat",
     });
   });
+  it.each(["{{step.0}}", "{{ step.2 }}", "{{step.3}}"])(
+    "rejects unavailable references before generation, image storage, or run creation (%s)",
+    async (token) => {
+      const { db, storageFrom } = database([
+        { ...makeStep(1, "Draw a cat"), kind: "image", model: "gpt-image-1" },
+        makeStep(2, `Make ${token} funny`),
+      ]);
+      mocks.auth.mockResolvedValue({ db, user: { id: adminId } });
+      const response = await POST(request(), context());
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: `Step 2 (“Step 2”) uses ${token}. Reference an earlier step.`,
+      });
+      expect(storageFrom).not.toHaveBeenCalled();
+      expect(mocks.generate).not.toHaveBeenCalled();
+      expect(
+        db.rpc.mock.calls.some(([name]) => name === "chainlab_create_run"),
+      ).toBe(false);
+    },
+  );
   it("preserves earlier outputs and records failure when a later provider step fails", async () => {
     const { db, updates } = database([
       makeStep(1, "Describe"),
